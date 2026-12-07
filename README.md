@@ -167,6 +167,7 @@ Section 8 explains each item:
 | Ports | 3 × Thunderbolt 4 / USB4 (40 Gb/s), **HDMI 2.0 output only**, SDXC, MagSafe |
 | Ethernet | **None built in.** Needs a USB-C/Thunderbolt adapter. |
 | HDMI input | **None.** No Mac has video input, so any HDMI design needs an external capture device. |
+| Capture dongle attached | MacroSilicon MS2109 USB 2.0 HDMI dongle (`534d:2109`), probed in §8.8 |
 
 ### 4.3 Verification status
 
@@ -177,7 +178,8 @@ Section 8 explains each item:
 | `cargo check --target aarch64-apple-darwin` (Metal build compiles) | ✅ Done |
 | Native build and Metal unpack on the M1 Max | ✅ Done (two-host run, §7.2) |
 | Two-host transfer over a direct 2.5 GbE cable, both modes, SHA-256 match | ✅ Done: 4 verified transfers plus 1 rejected corrupted transfer (§7.2) |
-| Anything involving HDMI | ❌ Design only (§8) |
+| HDMI channel probe with a $20 MS2109 dongle (iGPU HDMI → Mac) | ✅ Measured (§8.8) |
+| Bit-exact RGB HDMI capture / data transfer over HDMI | ❌ Design only (§8) |
 
 ---
 
@@ -205,7 +207,7 @@ These are approximate US prices from early December 2026, before tax. "Found" me
 
 | Device | Interface | Bit-exact RGB 4:4:4 on macOS? | Max useful mode | Approx. cost |
 |---|---|---|---|---:|
-| Generic "MS2130/MS2109" USB HDMI dongle | USB 3.0 / 2.0 UVC | **No.** MJPEG or YUY2 4:2:2, lossy | 1080p60 (compressed) | ~$15–30 (est.) |
+| Generic "MS2130/MS2109" USB HDMI dongle | USB 3.0 / 2.0 UVC | **No.** MJPEG or YUY2 4:2:2, lossy. The MS2109 measured ~6 MB/s error-free (§8.8) | 1080p60 (compressed) | ~$15–30 (est.) |
 | Elgato 4K S | USB, UVC | Unlikely (vendor YUV/NV12 pipeline) | 4K60 in, compressed/subsampled out | $160 MSRP (found) |
 | Elgato 4K X | USB 3.2 Gen 2, UVC | **Unverified.** Users report NV12 (4:2:0) on Apple Silicon. HDR capture is Windows-only. | HDMI 2.1 in (4K144) | ~$229–250 (found) |
 | Blackmagic UltraStudio Recorder 3G | Thunderbolt 3 | Unverified (the UltraStudio family does 10-bit YUV / 12-bit RGB; this model not confirmed) | 1080p60 | ~$149 (found) |
@@ -527,6 +529,90 @@ A ~$20 USB dongle can therefore work as a demonstration, but it can't compete wi
 3. Define the video frame format: header (magic, version, sequence, payload length, file offset), 3 bytes per pixel of data, a CRC per line, and FEC per frame. Port `pack`/`unpack` to it in WGSL.
 4. Make the protocol one-way: fountain coding (or a UART back channel) and the digest carried in the final frames.
 5. Benchmark 1080p60, then 2160p30, then 2160p60 against the 2.5 GbE results from §6, using the same files, the same `file_MB_s` definition and the same verification.
+
+### 8.8 Measured: a $20 USB dongle (MacroSilicon MS2109)
+
+Before buying an RGB-exact capture device, a cheap dongle was probed end to end with the tools in [`tools/hdmiprobe/`](tools/hdmiprobe/). The tools characterise a channel: they show known patterns on an HDMI output, capture them on the Mac, and measure what came back.
+
+**Setup (7 Dec 2026)**
+
+```text
+Linux probe.py (PySide6 full-screen) ─► motherboard HDMI (iGPU, HDMI-A-2) ─► MS2109 dongle ─USB 2.0─► MacBook
+        ▲                                                                                     │
+        └──────────── raw frames over the 2.5 GbE link ◄── capture_server.py + avcap ◄────────┘
+```
+
+* **Dongle:** MacroSilicon MS2109 (`534d:2109`), USB **2.0** at 480 Mb/s, UVC.
+  * Its EDID prefers 720p60 and accepts 1080p60 and 2160p30. Maximum TMDS clock is 300 MHz.
+  * It advertises YCbCr 4:4:4 and 4:2:2 support, but **no** RGB quantization-range control.
+* **Capture formats macOS offers:**
+  * `yuvs` (uncompressed YUYV 4:2:2): 1920×1080 at **5 fps** max, 1280×720 at 10 fps, 640×480 at 30 fps.
+  * `420v` (the dongle's MJPEG, decoded by macOS to NV12 video range): up to 1080p at a nominal 60 fps.
+* **Capture tool:** `avcap.swift` selects the exact device format and requests the same pixel format on output, so macOS performs no conversion. It also records presentation timestamps.
+
+  ffmpeg's AVFoundation input was tried first and was not used, for two reasons: its default constant-frame-rate output duplicated frames, and macOS silently converted from whichever device format was active. Also, the format has to be set again *after* `startRunning()`, or AVFoundation falls back to 25 fps.
+* **Why not the Radeon's HDMI port:** KWin could not enable `HDMI-A-1` in any mode. The kernel logged an order-3 `GFP_ATOMIC` **page allocation failure** inside `dc_create_stream_for_sink`, so amdgpu could not get 32 KB of contiguous memory to create the display stream. RAM was almost full: ZFS ARC held ~29 GB and under 1 GB was free. The motherboard (iGPU) HDMI port worked. The suggested fix for the Radeon port is untested: drop caches and compact memory, or cap `zfs_arc_max`.
+* Each probe shows seven patterns:
+  * alignment squares;
+  * 256-patch grey, red, green and blue ramps;
+  * 1–8 px stripe patterns;
+  * a grid of random symbols with block sizes 1, 2, 4 and 8 px and 2, 4, 16 or 256 grey levels.
+
+**What the channel does to the pixels.** Y is the captured luma code. The KWin settings were `RgbRange` and colour resolution.
+
+| HDMI RGB range (KWin) | Capture path | Black → Y | White → Y | Distinct levels out of 256 | Flat-patch noise (Y σ) | Edge overshoot |
+|---|---|---:|---:|---:|---:|---:|
+| Automatic or Limited | YUYV 4:2:2, 5 fps | 7 | 255 | 216 | 0.53 | +2.8 % |
+| Full | YUYV 4:2:2, 5 fps | 0 | 255 | 221 | 0.29 | none |
+| Automatic or Limited | MJPEG → NV12, 30 fps | 22 | 235 | 186 | 0.09 | +2.6 % |
+| Full | MJPEG → NV12, 30 fps | 16 | 235 | 195 | 0.01 | none |
+
+* **No setting passes all 256 levels.**
+  * *Automatic* produced exactly the same captures as *Limited*, so for this CEA mode KWin sends limited-range RGB (16–235).
+  * With *Full*, the dongle clips both ends and stretches the middle (fit slope 1.12, up to 22 codes off a straight line). That fits a device that assumes limited-range input.
+  * Colour resolution 8 vs 10 bpc made no difference.
+* **The channel is deterministic.** Successive frames of a static pattern were bit-identical (temporal noise 0.0). The errors come from a fixed mapping, spatial filtering and dithering, not from random noise. A decoder calibrated to each pixel's neighbourhood could therefore do better than the nearest-level decoding used here.
+* **MJPEG at 1080p is not 30 fps for data.** Static patterns captured at 30.0 fps, but random symbol frames dropped to **22.8–23.1 fps**. Hard-to-compress frames overrun the USB 2.0 link.
+
+**How much data gets through.** SER is the symbol error rate on a single captured frame, after decoding to the nearest calibrated level. Rates are computed at the *measured* frame rate.
+
+| Path | Coding | SER | Raw rate | Notes |
+|---|---|---:|---:|---|
+| YUYV, 5 fps | 1 px, 2 levels (1 bit/px) | **0** | **1.30 MB/s** | error-free in all range settings |
+| YUYV, 5 fps | 2×2 px, 4 levels | 0 (Limited) | 0.65 MB/s | 3 % SER with Full range |
+| YUYV, 5 fps | 4×4 px, 16 levels | 0 (Limited) | 0.32 MB/s | |
+| MJPEG, ~23 fps | **1 px, 2 levels (1 bit/px)** | **0** | **~6.0 MB/s** | best result: binary pixels survive the JPEG step intact |
+| MJPEG, ~23 fps | 2×2 px, 4 levels | 0.5 % | ~2.9 MB/s | |
+| MJPEG, ~23 fps | 1 px, 4 levels | 14–18 % | — | 1-px multi-level symbols don't survive |
+| Upper bound (mutual information, 1 px, 256 levels) | | | YUYV ~2.7 MB/s; MJPEG ~11.6 MB/s | the most any coding scheme could extract from these two captures |
+
+**Verdict:** a $20 MS2109 carries about **6 MB/s error-free** using 1 bit per pixel through its MJPEG mode, with an upper bound of ~12 MB/s. Compare that with **232 MB/s** measured over 2.5 GbE and **373 MB/s** for bit-exact RGB at 1080p60. Counter-intuitively, the *compressed* path beats the uncompressed one by about 4.6×, because USB 2.0 limits uncompressed 1080p to 5 fps. The dongle is good for developing the one-way protocol (frame sequence numbers, FEC, fountain coding). It is not a transport. Next probes worth running: an animated frame-counter pattern to measure dropped and duplicated frames between the 60 Hz output and the ~23–30 fps capture, and binary coding with Reed-Solomon error correction to confirm sustained error-free transfer.
+
+**Reproduce:**
+
+On the Mac (once), copy the three server files and build the capture tool:
+
+```bash
+scp tools/hdmiprobe/avcap.swift tools/hdmiprobe/capture_server.py tools/hdmiprobe/capture_server.command 192.168.2.1:hdmiprobe/
+```
+
+```bash
+ssh 192.168.2.1 'cd ~/hdmiprobe && swiftc -O avcap.swift -o avcap && open -a Terminal capture_server.command'
+```
+
+The server must run inside **Terminal**, because macOS refuses camera access to SSH sessions. The first time, click *Allow* on the camera prompt.
+
+On Linux, enable the HDMI output at 1920×1080, 60 Hz, scale 1. Keep the main monitor as priority 1, otherwise Plasma moves the panel to the new screen. Then run the probe:
+
+```bash
+kscreen-doctor output.HDMI-A-2.enable output.HDMI-A-2.mode.1920x1080@60 output.HDMI-A-2.scale.1 output.HDMI-A-2.position.2560,0 output.DP-3.priority.1 output.HDMI-A-2.priority.2
+```
+
+```bash
+python3 tools/hdmiprobe/probe.py run --screen HDMI-A-2 --label full --note "RgbRange full"
+```
+
+`probe.py analyze bench/hdmiprobe/<run>` re-analyses a saved run. It writes `report.json` and greyscale PNG previews of the captured frames.
 
 ---
 
