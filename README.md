@@ -20,7 +20,8 @@ Contents
 6. [Build, connect, transfer, benchmark](#6-build-connect-transfer-benchmark)
 7. [Measured results so far](#7-measured-results-so-far)
 8. [Discussion: replacing Ethernet with HDMI out and a capture device](#8-discussion-replacing-ethernet-with-hdmi-out-and-a-capture-device)
-9. [Sources](#9-sources)
+9. [Discussion: compressing the data with a codec](#9-discussion-compressing-the-data-with-a-codec)
+10. [Sources](#10-sources)
 
 All rates use **decimal units**: 1 MB/s = 10⁶ bytes/s and 1 Gb/s = 10⁹ bits/s. Prices are approximate US retail prices found in early December 2026 and change often. Check them before buying.
 
@@ -153,7 +154,7 @@ Section 8 explains each item:
 | Vulkan | Mesa **26.3.1** RADV, Vulkan 1.4.363. wgpu selects "AMD Radeon RX 9070 XT (RADV GFX1201)". |
 | OS / kernel | CachyOS (Arch), Linux 7.3.7-2-cachyos |
 | **NIC** | **Realtek RTL8125 2.5GbE** (`enp18s0`, driver `r8169`) on a chipset PCIe 2.0 x1 lane (5 GT/s). That leaves enough headroom for 2.5 Gb/s, but not for 10 Gb/s. |
-| NIC link right now | **1000 Mb/s full duplex**. The NIC advertises 2500BASE-T, but the device at the other end of the cable only advertises up to 1000BASE-T. **Connect directly to a 2.5 GbE adapter on the Mac to get 2.5 Gb/s.** |
+| NIC link | Connected **directly** to the Mac's 2.5 GbE adapter, it negotiates **2500 Mb/s full duplex**, and iperf3 measures 2.347 Gb/s with zero retransmissions (§7). When it is plugged into the house network instead, the other end only advertises 1000BASE-T and the link drops to 1 Gb/s. |
 | Wi-Fi | MediaTek MT7922 (Wi-Fi 6E). Leave it up for Internet access. |
 | Storage | SK hynix P31 2 TB NVMe and Solidigm P41 Plus 2 TB NVMe (DRAM-less). 9 × 6 TB HGST SAS/SATA HDDs on two LSI SAS3008 HBAs behind a PLX PEX8724 switch. ASMedia ASM1064 SATA. |
 | `/home` filesystem | ZFS, **98 % full (~44 GB free)**. Keep benchmark files small or point `bench/` at a different dataset. |
@@ -174,8 +175,8 @@ Section 8 explains each item:
 | Linux build, unit tests, GPU self-test on the RX 9070 XT (Vulkan) | ✅ Done on this machine |
 | Both modes end-to-end over loopback, plus all fault-injection tests | ✅ Done (see §7) |
 | `cargo check --target aarch64-apple-darwin` (Metal build compiles) | ✅ Done |
-| Native run on the M1 Max | ❌ Not yet observed |
-| Two-host transfer over a real 2.5 GbE cable | ❌ Not yet observed (and the NIC is currently on a 1 GbE partner) |
+| Native build and Metal unpack on the M1 Max | ✅ Done (two-host run, §7.2) |
+| Two-host transfer over a direct 2.5 GbE cable, both modes, SHA-256 match | ✅ Done: 4 verified transfers plus 1 rejected corrupted transfer (§7.2) |
 | Anything involving HDMI | ❌ Design only (§8) |
 
 ---
@@ -196,8 +197,8 @@ These are approximate US prices from early December 2026, before tax. "Found" me
 
 | Option | Parts | Approx. cost | Expected file rate (TCP / GPU mode) |
 |---|---|---:|---|
-| **Today** | Existing NIC, via a 1 GbE device | $0 | ~110 / ~85 MB/s |
-| **2.5 GbE direct** (the plan) | USB-C 2.5 GbE adapter: UGREEN CM648 **$26** or Plugable USBC-E2500 **$29** (found) + Cat6 cable ~$10 (est.) | **~$36–40** | ~280 / ~210 MB/s |
+| Existing NIC via a 1 GbE switch/router | Nothing to buy | $0 | ~110 / ~85 MB/s (estimate) |
+| **2.5 GbE direct** (the plan) | USB-C 2.5 GbE adapter: UGREEN CM648 **$26** or Plugable USBC-E2500 **$29** (found) + Cat6 cable ~$10 (est.) | **~$36–40** | **232 / 157 MB/s measured** (§7.2); ~290 / ~220 MB/s once the receiver bottleneck is fixed |
 | **10 GbE direct** | Mac: OWC TB4 10GbE **$165–170** or Sonnet Solo10G **$200** (found). PC: 10GBASE-T PCIe x4 NIC (Intel X550 / Marvell AQC113 class) ~$90–150 new, ~$40 used (est.). Cat6a ~$15 (est.) | **~$270–365** | ~1100 / ~800 MB/s, *if* disks and the GPU path keep up. Needs a free x4 slot on the PC. |
 
 ### 5.3 HDMI capture options for the Mac (receiver side)
@@ -372,16 +373,57 @@ The smoke test uses loopback only. It covers empty and partial-tail files, multi
 
 ## 7. Measured results so far
 
-On this machine, both ends running locally over **loopback** (`tests/smoke.py --benchmark-mib 512`, 4 MiB chunks, 128 frames, Mesa 26.3.1 RADV, RX 9070 XT, 7 Dec 2026):
+### 7.1 Loopback (one machine)
+
+Both ends ran on the Linux PC over **loopback** (`tests/smoke.py --benchmark-mib 512`, 4 MiB chunks, 128 frames, Mesa 26.3.1 RADV, RX 9070 XT, 7 Dec 2026):
 
 | Mode | Original bytes | Payload bytes | Elapsed | File rate | Payload rate |
 |---|---:|---:|---:|---:|---:|
 | Plain TCP | 536,870,912 | 536,870,912 | 0.646 s | **831 MB/s** | 831 MB/s |
 | GPU pixels | 536,870,912 | 715,829,248 (+33.33 %) | 0.831 s | **646 MB/s** | 861 MB/s |
 
-**GPU/TCP = 0.78×** on loopback, with one GPU doing both pack and unpack. All regression and fault-injection checks passed.
+GPU/TCP = 0.78×, with one GPU doing both pack and unpack. All regression and fault-injection checks passed.
 
-What this means for the real link: both loopback rates are well above 2.5 GbE (~294 MB/s of TCP payload), so the **cable will be the bottleneck**. Expect GPU mode to land near **0.75× of plain TCP**, roughly 280 vs 210 MB/s on 2.5 GbE, because of the pixel expansion rather than GPU compute. On today's 1 GbE link partner, expect about 110 vs 85 MB/s. These figures are predictions, not measurements, until the two-host run in §6 has been done.
+### 7.2 Two hosts over direct 2.5 GbE (RX 9070 XT → M1 Max)
+
+**Link:** `enp18s0` ↔ the Mac's USB-C adapter, negotiated **2500 Mb/s full duplex**. iperf3 measured **2.347 Gb/s (293.4 MB/s)** with **0 TCP retransmissions**.
+
+**Transfers:** the same 512 MiB random file (536,870,912 bytes), 4 MiB chunks, 128 frames, two runs per mode in alternating order (GPU, TCP, TCP, GPU). Sender: Radeon RX 9070 XT (Vulkan). Receiver: Apple M1 Max (Metal).
+
+| Mode | Run 1 | Run 2 | **Median file rate** | Elapsed | Payload on wire |
+|---|---:|---:|---:|---:|---:|
+| Plain TCP | 238.23 MB/s | 226.05 MB/s | **232.14 MB/s** | 2.25–2.38 s | 536,870,912 B |
+| GPU pixel modem | 155.78 MB/s | 158.84 MB/s | **157.31 MB/s** | 3.38–3.45 s | 715,829,248 B (+33.33 %), 208–212 MB/s |
+
+* All four received files match the source SHA-256 `b0ecbe04…baaa25`, checked both by the tool and independently.
+* A separate run with `--corrupt-first-pixel` was **rejected** by the Mac's GPU parity check, and no file was published.
+* **GPU mode was 32 % slower than plain TCP** (0.68×). The prediction had been 0.75×, with both modes near the link limit (~280 vs ~210 MB/s). Neither mode reached the link limit.
+
+**Where the time went:** per-stage times from the `STAGES` lines, in seconds, mean of the two runs:
+
+| Stage | TCP sender | TCP receiver | GPU sender | GPU receiver |
+|---|---:|---:|---:|---:|
+| GPU upload + dispatch + readback | — | — | 0.23 | 0.32 |
+| File I/O | 0.14 | 0.08 | 0.20 | 0.08 |
+| **CRC32 + SHA-256** | 0.22 | **1.54** | 0.25 | **1.53** |
+| Socket I/O (includes waiting for the peer) | 1.96 | 0.68 | 2.74 | 1.45 |
+| Publish `fsync` + link | — | 0.02 | — | 0.02 |
+| **Elapsed** | 2.31 | 2.31 | 3.41 | 3.41 |
+
+What this shows:
+
+1. **The receiver is the bottleneck, not the cable or the GPU.** The receiver handles one frame at a time (read, unpack, check, hash, write), and its stage times add up to the whole elapsed time. Every stage it spends time on directly delays the transfer.
+2. **SHA-256 on the Mac costs 1.54 s per transfer, about 350 MB/s.** The same work takes 0.22 s (about 2.5 GB/s) on the Ryzen. The cause is in the build: `sha2` 0.10 uses Apple's SHA-256 hardware instructions only when its `asm` feature is enabled, and this project's `Cargo.toml` does not enable it, so the Mac falls back to the software implementation. On x86 the crate detects SHA-NI without that feature. On its own, this takes 67 % of plain-TCP time and 45 % of GPU-mode time.
+3. **GPU mode's extra 1.1 s splits into two parts.** About 0.6 s is the extra 179 MB of pixel parity at roughly 293 MB/s. About 0.3 s is GPU upload, dispatch and readback on the Mac, which happens in sequence with everything else. The Radeon's 0.23 s mostly overlaps with the network.
+4. The GPU kernels are not the problem. The cost is the synchronous move into and out of GPU buffers for each 4 MiB chunk.
+
+**Fixes that should come next** (expected effect, not yet measured):
+
+* Enable hardware SHA-256 on aarch64 only: `[target.'cfg(target_arch = "aarch64")'.dependencies] sha2 = { version = "0.10", features = ["asm"] }`. Software SHA should drop from ~1.5 s to a few tenths of a second.
+* Pipeline the receiver: socket reads on one thread, GPU unpack and CRC on a second, SHA-256 and the file write on a third, with two or three chunk buffers. The socket would then stay busy all the time.
+* With both changes, plain TCP should approach the iperf3 ceiling (~290 MB/s), and GPU mode should approach 0.75 × that (~220 MB/s), which is the limit set by the pixel parity overhead.
+
+The raw results are in `gpumodem-ethernet-results.json`. That file was produced during the benchmark session and is not part of this repo.
 
 ---
 
@@ -488,7 +530,77 @@ A ~$20 USB dongle can therefore work as a demonstration, but it can't compete wi
 
 ---
 
-## 9. Sources
+## 9. Discussion: compressing the data with a codec
+
+The idea: since the data is now pixels, use a modern video or image codec in **lossless** mode to shrink it before it reaches the link. It has to be lossless, because a single wrong bit fails the SHA-256. The idea is reasonable, but it turns out to be the wrong tool. A general-purpose compressor applied to the **bytes**, *before* they become pixels, does far better.
+
+### 9.1 Why video codecs don't help here
+
+A lossless video codec (FFV1, H.264 High 4:4:4 at QP 0, HEVC lossless, lossless AV1, JPEG XL, PNG) is a **predictor plus an entropy coder** tuned for natural images. It guesses each pixel from its neighbours (left, above, the previous frame) and stores only the difference. That works because real images are smooth and move gradually.
+
+File bytes packed into pixels look nothing like that. Neighbouring "pixels" are unrelated bytes, and redundancy in files is long-range: a repeated word, a struct layout, a block of zeros a megabyte later. Data compressors (LZ77-family: zstd, LZ4, xz) find those repeats with match search over a large window. Image predictors can't. If the data is random, encrypted or already compressed (video, JPEG, ZIP, most game assets, the `/dev/urandom` test file), **nothing** can compress it, and a codec only adds its own overhead.
+
+### 9.2 Measured on this machine
+
+Three 62.2 MB inputs, each laid out as ten 1920×1080 RGB24 frames, exactly as the HDMI format in §8 would carry them:
+
+* *random*: `/dev/urandom`, the same kind of data as the benchmark file.
+* *text*: Rust source code from `~/.cargo/registry`.
+* *binary*: shared libraries from `/usr/lib`.
+
+Each codec was decoded back and SHA-256-compared. All except AV1 were bit-exact.
+
+| Method (applied to) | random | text | binary | Encode speed (approx.) |
+|---|---:|---:|---:|---:|
+| Uncompressed pixels | 100 % | 100 % | 100 % | — |
+| FFV1 level 3, 16 threads (pixels) | 111.3 % | 90.4 % | 108.7 % | ~330–390 MB/s |
+| H.264 lossless `libx264rgb -qp 0`, ultrafast (pixels) | **156.5 %** | 123.3 % | 153.0 % | — |
+| H.264 lossless `libx264rgb -qp 0`, medium (pixels) | 100.6 % | 99.3 % | 98.2 % | ~110–170 MB/s |
+| HEVC lossless `libx265`, fast, GBR (pixels) | 133.1 % | 104.9 % | 130.6 % | ~60 MB/s |
+| PNG, level 1 (pixels) | 105.8 % | 87.3 % | 93.9 % | — |
+| JPEG XL lossless, effort 1 (pixels) | 112.1 % | 94.7 % | 110.5 % | ~680–860 MB/s |
+| AV1 `libaom -lossless 1` (pixels) | 49.1 % ⚠ | 32.2 % ⚠ | 47.8 % ⚠ | **not bit-exact**, see below |
+| **zstd -1, 1 thread (bytes)** | 100.0 % | **21.1 %** | **38.5 %** | ~620–660 MB/s (2 GB/s on random) |
+| zstd -3, 16 threads (bytes) | 100.0 % | 18.9 % | 33.9 % | ~1.2–1.7 GB/s |
+| zstd -19, 16 threads (bytes) | 100.0 % | 13.7 % | 27.6 % | slow (archival) |
+| **LZ4 -1 (bytes)** | 100.0 % | 30.3 % | 51.1 % | ~2.1–2.7 GB/s; decode ~2.8–3.0 GB/s |
+
+Sizes are output as a percentage of input; lower is better. Speeds are single wall-clock runs on the Ryzen 9 7950X, including process start-up, so treat them as rough. Decoders ran at roughly 200–430 MB/s for FFV1 and H.264, ~80 MB/s for HEVC, and 1.4–1.9 GB/s for zstd -1 on one thread.
+
+What the table shows:
+
+* **The best lossless video codec saved about 10 % on text and made random data 0.6–57 % *bigger*.** The test file is random, so every codec would have slowed the benchmark down.
+* **zstd on the raw bytes saved 79 % on text and 62 % on binaries** on a single core, and stored incompressible data at about 2 GB/s with only 1.4 kB of overhead per 62 MB. It never expands data in a way that matters.
+* **"Lossless" mode is not a guarantee.** AV1 encoded with libaom's `-lossless 1` produced files *half the size of random data*. That is impossible for a lossless coder, and decoding confirmed the output was not bit-exact. The cause wasn't investigated. The lesson: any codec in the path must be checked end-to-end against the original. The existing SHA-256 would catch this, but as a failed transfer, not a correct one.
+
+### 9.3 Hardware codecs don't change this
+
+The RX 9070 XT (VCN) and the M1 Max media engine have fast fixed-function H.264, HEVC and AV1 blocks. They are designed for lossy, chroma-subsampled video. Neither vendor documents a lossless H.264/HEVC/AV1 encode mode on the Radeon paired with a matching hardware lossless decode on the Mac; verify before planning around one. Even if they had one, §9.2 shows a lossless video codec gains almost nothing on file data. The same goes for "visually lossless" formats that sound related: ProRes 4444 and **Display Stream Compression (DSC)** on DP/HDMI 2.1 are *lossy*. DSC must stay **off** on the HDMI modem link, and the capture device's compressed modes (MJPEG/H.264) are exactly what §8.6 warns about.
+
+### 9.4 The right design: compress bytes, then modulate
+
+```text
+file ─► chunk ─► zstd/LZ4 (CPU, multi-threaded) ─► CRC over ORIGINAL bytes ─► GPU pack ─► link
+link ─► GPU unpack ─► decompress ─► CRC + SHA-256 over original bytes ─► publish
+```
+
+* **Per-chunk and adaptive.** Compress each 4 MiB chunk. If the result isn't smaller, send the chunk as stored, with a flag in the frame header, so random or media data costs essentially nothing.
+* **Checksums stay on the original bytes**, so compression bugs are caught exactly like link errors.
+* **Use LZ4 or zstd -1…-3.** At 2.5 GbE (~290 MB/s on the wire), text at zstd -1 ratios would arrive at an effective **~1.3 GB/s of original file data**. One compression thread (~650 MB/s) would then be the limit, so use 2–4 threads. Over HDMI at 2160p60 (~1.27 GB/s payload), compressible data could reach several GB/s, but only with multi-threaded zstd or LZ4 on both ends.
+* **The CPU is the right place for it.** The Ryzen has 16 mostly idle cores and the M1 Max has 8 performance cores. Portable GPU LZ compression in WGSL is not a mature option, while zstd and LZ4 on CPU are fast enough to stay ahead of 2.5 GbE and close to 10 GbE.
+* **Benchmark honestly.** `file_MB_s` already counts *original* bytes, so compression will show up directly in it. Report the compression ratio next to it, and benchmark random, text and binary inputs separately. On the current random test file, compression should be a no-op.
+
+**Bottom line:** compression helps whenever the data is compressible, on either transport. It belongs *before* the pixel modem, as zstd/LZ4 on bytes, not inside it as a video codec. A codec on the link is the thing to avoid: it either does nothing (lossless) or destroys the data (lossy).
+
+Reproduce one row of the experiment:
+
+```bash
+ffmpeg -f rawvideo -pix_fmt rgb24 -s 1920x1080 -r 60 -i input.raw -c:v ffv1 -level 3 -slices 24 out.mkv && ffmpeg -i out.mkv -f rawvideo -pix_fmt rgb24 - | sha256sum && sha256sum input.raw
+```
+
+---
+
+## 10. Sources
 
 Prices and capture-device specs used in §5 and §8 (checked December 2026; prices change):
 
