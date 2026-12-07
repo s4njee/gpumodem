@@ -1,0 +1,14 @@
+[package]
+name = "gpumodem"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "A reversible GPU pixel transport experiment over TCP"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["derive"] }
+crc32fast = "1"
+pollster = "0.4"
+sha2 = "0.10"
+wgpu = { version = "=27.0.1", default-features = false, features = ["std", "parking_lot", "metal", "vulkan", "wgsl"] }
